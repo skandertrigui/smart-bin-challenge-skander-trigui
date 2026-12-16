@@ -8,19 +8,26 @@ from torch.utils.data import DataLoader, Subset
 from torchvision import transforms as T
 from torchvision.datasets import ImageFolder
 
-from model import CLASSES, build_model, eval_transform, save_model
+from model import CLASSES, IMAGE_SIZE, build_model, eval_transform, save_model
 
 # Your settings: change them, and write down what each change gives.
-MODEL = "mobilenet_v3_small"        # mobilenet_v3_small | resnet18 | efficientnet_b0
-EPOCHS = 5
+MODEL = "resnet18"                  # mobilenet_v3_small | resnet18 | efficientnet_b0
+EPOCHS = 8
 BATCH_SIZE = 32
-LEARNING_RATE = 1e-3
+LR_TAIL = 5e-5
+LR_HEAD = 3e-4
+WEIGHT_DECAY = 5e-4
+UNFREEZE_TAIL = True
 DEVICE = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
-# TO_DO 5: data augmentation. With 100 images per class, this matters.
-#   For now, training images are not changed at all. Build your own T.Compose([...]) with random changes,
-#   and end it with the same ToTensor and Normalize as eval_transform (see model.py).
-train_transform = eval_transform
+# TO_DO 5: data augmentation légère sur le jeu d'entraînement uniquement.
+train_transform = T.Compose([
+    T.RandomHorizontalFlip(p=0.5),
+    T.RandomRotation(degrees=10),
+    T.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    T.ToTensor(),
+    T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+])
 
 
 def make_loaders(val_share=0.2, seed=2):
@@ -48,10 +55,11 @@ def train_one_epoch(model, loader, optimizer, loss_fn):
         images, labels = images.to(DEVICE), labels.to(DEVICE)
 
         # TO_DO 3: one training step.
-        #   Reset the gradients, compute the outputs and the loss, backpropagate, update the weights.
-        loss = None
-        if loss is None:
-            raise NotImplementedError("TO_DO 3 in train.py: write the training step")
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = loss_fn(outputs, labels)
+        loss.backward()
+        optimizer.step()
 
         total += loss.item() * len(images)
     return total / len(loader.dataset)
@@ -66,24 +74,40 @@ def evaluate(model, loader):
         images, labels = images.to(DEVICE), labels.to(DEVICE)
 
         # TO_DO 4: add to `correct` the number of images whose highest output is the right class.
-        raise NotImplementedError("TO_DO 4 in train.py: count the correct predictions")
+        outputs = model(images)
+        predictions = outputs.argmax(dim=1)
+        correct += (predictions == labels).sum().item()
 
     return correct / len(loader.dataset)
+
+
+def build_optimizer(model):
+    if MODEL == "resnet18":
+        head_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("fc.")]
+        tail_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("fc.")]
+        return torch.optim.AdamW([
+            {"params": tail_params, "lr": LR_TAIL, "weight_decay": WEIGHT_DECAY},
+            {"params": head_params, "lr": LR_HEAD, "weight_decay": WEIGHT_DECAY},
+        ])
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    return torch.optim.AdamW(trainable, lr=LR_HEAD, weight_decay=WEIGHT_DECAY)
 
 
 def main():
     torch.manual_seed(0)
     train_loader, val_loader = make_loaders()
-    model = build_model(MODEL).to(DEVICE)
+    model = build_model(MODEL, unfreeze_tail=UNFREEZE_TAIL).to(DEVICE)
     trainable = [p for p in model.parameters() if p.requires_grad]
     print(f"{MODEL} on {DEVICE}: {sum(p.numel() for p in trainable):,} parameters to train")
-    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE)
+    optimizer = build_optimizer(model)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
     loss_fn = nn.CrossEntropyLoss()
 
     best = -1.0
     for epoch in range(1, EPOCHS + 1):
         start = time.time()
         loss = train_one_epoch(model, train_loader, optimizer, loss_fn)
+        scheduler.step()
         accuracy = evaluate(model, val_loader)
         kept = ""
         if accuracy > best:

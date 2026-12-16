@@ -16,18 +16,32 @@ eval_transform = T.Compose([
 ])
 
 
-def build_model(name, pretrained=True):
+def build_model(name, pretrained=True, unfreeze_tail=False):
     """Return the network `name` with 5 outputs, one per class."""
     if name not in MODELS:
         raise ValueError(f"Choose one of {MODELS}")
     model = torchvision.models.get_model(name, weights="DEFAULT" if pretrained else None)
 
     # TO_DO 1: adapt the network to our 5 classes.
-    #   a) Replace its last layer by a new nn.Linear with len(CLASSES) outputs.
-    #      ResNet-18 ends with model.fc, the two others with model.classifier[-1]. Use print(model) to look inside.
-    #   b) Choose what to train: freeze everything except your new layer (fast), or leave more layers free (slower).
-    #   Later, come back and change what you like: dropout, a bigger head, more free layers...
-    raise NotImplementedError("TO_DO 1 in model.py: replace the last layer")
+    for param in model.parameters():
+        param.requires_grad = False
+
+    if name == "resnet18":
+        model.fc = nn.Linear(model.fc.in_features, len(CLASSES))
+    else:
+        model.classifier[-1] = nn.Linear(model.classifier[-1].in_features, len(CLASSES))
+
+    # Levier 2 : dégel ciblé des derniers blocs.
+    if unfreeze_tail:
+        if name == "resnet18":
+            for param in model.layer4.parameters():
+                param.requires_grad = True
+        elif name == "mobilenet_v3_small":
+            for param in model.features[-2:].parameters():
+                param.requires_grad = True
+        elif name == "efficientnet_b0":
+            for param in model.features[-2:].parameters():
+                param.requires_grad = True
 
     return model
 
@@ -38,9 +52,13 @@ def predict(model, images):
     model.eval()
 
     # TO_DO 2: images -> probabilities.
-    #   a) Apply eval_transform to each image and stack the results into one batch.
-    #   b) Give the batch to the model, then turn its outputs into probabilities that sum to 1 for each image.
-    raise NotImplementedError("TO_DO 2 in model.py: compute the probabilities")
+    batch = torch.stack([eval_transform(image.convert("RGB")) for image in images])
+
+    device = next(model.parameters()).device
+    batch = batch.to(device)
+
+    logits = model(batch)
+    return torch.softmax(logits, dim=1).cpu()
 
 
 def save_model(model, name, path="model.pt"):
@@ -49,6 +67,6 @@ def save_model(model, name, path="model.pt"):
 
 def load_model(path="model.pt"):
     saved = torch.load(path, map_location="cpu")
-    model = build_model(saved["name"], pretrained=False)
+    model = build_model(saved["name"], pretrained=False, unfreeze_tail=False)
     model.load_state_dict(saved["weights"])
     return model.eval()
